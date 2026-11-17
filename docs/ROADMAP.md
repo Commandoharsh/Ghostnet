@@ -40,9 +40,9 @@ GhostNet provides reliable communication during natural disasters, infrastructur
 | **Phase 1** | **M1: Foundation** | Project setup, TypeScript strict mode, steering specs, architecture standards | **Completed** |
 | **Phase 2** | **M2: Messaging** | Local dashboard, IndexedDB outbox, offline message creation, REST bridge | **Completed** |
 | **Phase 3** | **M3: Transport Abstraction** | Transport contracts, lifecycle, registry, simulator peer links, versioned packet envelope, unit test suite | **Completed** |
-| **Phase 4** | **M4: Mesh Networking** | Node discovery (`PeerDiscovery`), topology tracking, direct delivery, multi-hop routing | Next Priority |
-| **Phase 5** | **M5: Store-and-Forward** | Persistent node queues, retry scheduling, congestion control, disconnections | Planned |
-| **Phase 6** | **M6: Hardware Integrations** | Local Wi-Fi socket adapter, ESP32 / Raspberry Pi gateway bridge, LoRa (SX1262), BLE | Planned |
+| **Phase 4** | **M4: Mesh Networking** | Node discovery (`PeerDiscovery`), topology tracking, direct delivery, multi-hop routing | **Completed** |
+| **Phase 5** | **M5: Store-and-Forward** | Persistent node queues, retry scheduling, congestion control, disconnections | **Completed** |
+| **Phase 6** | **M6: Hardware Integrations** | Local Wi-Fi socket adapter, ESP32 / Raspberry Pi gateway bridge, LoRa (SX1262), BLE | Next Priority |
 | **Phase 7** | **M7: Intelligent Routing** | Link quality evaluation, adaptive transport selection, priority routing | Planned |
 | **Phase 8** | **M8: AI Emergency Triage** | Validated local triage model (Scikit-learn, Transformers, Ollama) | Planned |
 | **Phase 9** | **M9: Multilingual Translation** | Offline local translation models, language detection, original preservation | Planned |

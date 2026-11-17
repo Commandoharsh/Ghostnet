@@ -47,6 +47,11 @@ export type AckTimedOutHandler = (messageId: string, destinationId: string) => v
 export type RouteFailureHandler = (messageId: string, destinationId: string, reason: string) => void;
 export type NeighborChangedHandler = (nodeId: string, event: "added" | "refreshed" | "expired") => void;
 
+export interface StoreAndForwardRelayTarget {
+  storeRelayMessage(message: TransportMessage): Promise<boolean>;
+  notifyConnectivity(nodeId?: string): void;
+}
+
 // ---------------------------------------------------------------------------
 // MeshEngine
 // ---------------------------------------------------------------------------
@@ -74,6 +79,9 @@ export class MeshEngine {
 
   // Cleanup handle for the inbound message subscription.
   private unsubscribeInbound: (() => void) | null = null;
+
+  // Attached Store-and-Forward engine for offline and relay caching
+  private safEngine: StoreAndForwardRelayTarget | null = null;
 
   constructor(
     registry: TransportRegistry,
@@ -169,6 +177,10 @@ export class MeshEngine {
     this.neighborListeners.forEach(h => {
       try { h(nodeId, event); } catch { /* isolate */ }
     });
+
+    if (this.safEngine) {
+      try { this.safEngine.notifyConnectivity(nodeId); } catch { /* isolate */ }
+    }
   }
 
   /**
@@ -292,7 +304,15 @@ export class MeshEngine {
         break;
 
       case "drop":
-        // Drop silently; the reason is available for diagnostics via tests.
+        if (
+          this.safEngine &&
+          decision.reason?.includes("No route") &&
+          message.destinationNodeId &&
+          message.destinationNodeId !== this.identity.nodeId &&
+          message.destinationNodeId !== "broadcast"
+        ) {
+          void this.safEngine.storeRelayMessage(message);
+        }
         break;
     }
   }
@@ -372,6 +392,9 @@ export class MeshEngine {
           this.routes.markRecovered(dest, alt.nextHopId);
           this.forward(message, alt.nextHopId, alt.adapterId);
         } else {
+          if (this.safEngine) {
+            void this.safEngine.storeRelayMessage(message);
+          }
           this.routeFailureListeners.forEach(h => {
             try {
               h(message.messageId, dest, result.reason ?? "Forward failed, no alternative route");
@@ -576,4 +599,11 @@ export class MeshEngine {
     return this.retryManager;
   }
 
+  setStoreAndForward(engine: StoreAndForwardRelayTarget | null): void {
+    this.safEngine = engine;
+  }
+
+  getStoreAndForward(): StoreAndForwardRelayTarget | null {
+    return this.safEngine;
+  }
 }
