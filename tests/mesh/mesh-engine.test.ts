@@ -869,6 +869,8 @@ test("mesh: single-adapter send failure on a stopped adapter returns rejection",
   const result = await engine.send(msg);
   assert.equal(result.accepted, false, "Send to stopped adapter must fail");
   assert.ok(result.reason, "Failure reason must be provided");
+
+  await engine.stop();
 });
 
 // ---------------------------------------------------------------------------

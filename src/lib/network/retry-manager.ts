@@ -159,6 +159,7 @@ export class RetryManager {
     this.timerId = setInterval(() => {
       void this.tick(attemptFn, exhaustedFn);
     }, interval);
+    this.timerId.unref?.();
   }
 
   /** Stop the internal retry timer. */

@@ -80,6 +80,9 @@ export class MeshEngine {
     config: MeshEngineConfig,
     store?: MessageStore,
   ) {
+    if (!config?.identity?.nodeId || typeof config.identity.nodeId !== "string" || !config.identity.nodeId.trim()) {
+      throw new Error("MeshEngine requires a valid, non-blank nodeId");
+    }
     this.identity = config.identity;
     this.manager = new TransportManager(registry);
     this.neighborTtlMs = config.neighborTtlMs ?? 60_000;
@@ -144,12 +147,13 @@ export class MeshEngine {
     adapterId: string,
     signalQuality = 1.0,
   ): void {
+    if (!nodeId?.trim() || !adapterId?.trim() || nodeId.trim() === this.identity.nodeId) {
+      return;
+    }
     const isNew = !this.neighbors.has(nodeId);
 
-    // Determine transport kind from the adapter ID — direct registry lookup
-    // is synchronous; we use a simple scan of the ready adapters list.
-    // If not found assume simulator.
-    const adapter = this.manager["registry"].get(adapterId);
+    // Determine transport kind from the adapter ID
+    const adapter = this.manager.getAdapter(adapterId);
     const transportKind = adapter?.kind ?? "simulator";
 
     this.neighbors.update(nodeId, adapterId, transportKind, signalQuality);
@@ -207,7 +211,13 @@ export class MeshEngine {
     message: TransportMessage,
     requestAck = false,
   ): Promise<{ accepted: boolean; reason?: string }> {
-    // Validate before anything touches the transport.
+    // Validate identities and parameters before anything touches the transport.
+    if (message.destinationNodeId !== undefined && !message.destinationNodeId.trim()) {
+      return { accepted: false, reason: "Invalid destination node ID" };
+    }
+    if (!message.sourceNodeId || !message.sourceNodeId.trim()) {
+      return { accepted: false, reason: "Invalid source node ID" };
+    }
     if (Date.parse(message.expiresAt) <= Date.now()) {
       return { accepted: false, reason: "Message expired before send" };
     }
@@ -255,8 +265,13 @@ export class MeshEngine {
 
     // --- Classify: ACK control message or data message ---
     if (this.isAckMessage(message)) {
-      this.handleAck(message);
-      return;
+      const dest = message.destinationNodeId;
+      if (!dest || dest === this.identity.nodeId || dest === "broadcast") {
+        this.handleAck(message);
+        return;
+      }
+      // If the ACK is addressed to another node, do not drop it here;
+      // let it fall through to forwardDecision so it can be forwarded to the source.
     }
 
     // --- Announce the source as a neighbor (refresh last-seen) ---
@@ -449,6 +464,17 @@ export class MeshEngine {
       if (!result.accepted) {
         // Mark the route failed so the routing table reflects the failure.
         this.routes.markFailed(dest, route.nextHopId);
+
+        // Attempt alternative route if available
+        const alt = this.routes.alternativeRoute(dest, route.nextHopId);
+        if (alt) {
+          const altResult = await this.manager.send(alt.adapterId, message);
+          if (altResult.accepted) {
+            return altResult;
+          }
+          this.routes.markFailed(dest, alt.nextHopId);
+        }
+
         this.routeFailureListeners.forEach(h => {
           try { h(message.messageId, dest, result.reason ?? "Send rejected"); } catch { /* isolate */ }
         });
@@ -475,8 +501,8 @@ export class MeshEngine {
     const dest = record.destinationId;
     const failedAdapterId = record.adapterId;
 
-    // Find an alternative route that is not through the previously failed adapter.
-    const route = this.routes.alternativeRoute(dest, record.message.destinationNodeId ?? "");
+    // Find an alternative route or best available active route
+    const route = this.routes.alternativeRoute(dest, record.message.destinationNodeId ?? "") ?? this.routes.bestRoute(dest);
     const adapterId = route?.adapterId ?? failedAdapterId;
 
     const retryMessage: TransportMessage = {

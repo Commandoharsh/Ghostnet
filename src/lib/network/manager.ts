@@ -169,4 +169,12 @@ export class TransportManager {
     }
     return ready;
   }
+
+  getAdapter(id: string): TransportAdapter | undefined {
+    return this.registry.get(id);
+  }
+
+  getRegistry(): TransportRegistry {
+    return this.registry;
+  }
 }

@@ -43,6 +43,7 @@ export class AckTracker {
       this.pending.delete(entry.messageId);
       entry.onTimeout();
     }, entry.timeoutMs);
+    timerId.unref?.();
 
     this.pending.set(entry.messageId, { ...entry, timerId });
     return true;
@@ -60,15 +61,15 @@ export class AckTracker {
       // Duplicate ACK — suppress silently.
       return false;
     }
-    this.received.add(record.originalMessageId);
 
     const entry = this.pending.get(record.originalMessageId);
     if (!entry) {
       // ACK arrived but nothing was waiting (message already timed out or
-      // was never registered — harmless).
+      // was never registered — reject).
       return false;
     }
 
+    this.received.add(record.originalMessageId);
     clearTimeout(entry.timerId);
     this.pending.delete(record.originalMessageId);
     entry.onAck(record);

@@ -30,8 +30,14 @@ export class RoutingTable {
     nextHopId: string,
     adapterId: string,
     metric: RouteMetric,
-  ): void {
-    if (!destinationId || !nextHopId || !adapterId) return;
+  ): boolean {
+    if (!destinationId?.trim() || !nextHopId?.trim() || !adapterId?.trim()) return false;
+    if (!metric || typeof metric.hopCount !== "number" || metric.hopCount < 1 || !Number.isInteger(metric.hopCount)) {
+      return false;
+    }
+    if (typeof metric.signalQuality !== "number" || metric.signalQuality < 0 || metric.signalQuality > 1 || Number.isNaN(metric.signalQuality)) {
+      return false;
+    }
 
     const existing = this.routes.get(destinationId) ?? [];
     const idx = existing.findIndex(
@@ -55,6 +61,7 @@ export class RoutingTable {
     }
 
     this.routes.set(destinationId, existing);
+    return true;
   }
 
   /**
@@ -87,6 +94,50 @@ export class RoutingTable {
   /** Remove all routes toward a destination. */
   remove(destinationId: string): void {
     this.routes.delete(destinationId);
+  }
+
+  /** Remove a specific route towards a destination via a given next hop. */
+  removeRoute(destinationId: string, nextHopId: string): boolean {
+    const entries = this.routes.get(destinationId);
+    if (!entries) return false;
+    const initialLen = entries.length;
+    const filtered = entries.filter(r => r.nextHopId !== nextHopId);
+    if (filtered.length === initialLen) return false;
+    if (filtered.length === 0) {
+      this.routes.delete(destinationId);
+    } else {
+      this.routes.set(destinationId, filtered);
+    }
+    return true;
+  }
+
+  /** Retrieve all routes (active and inactive) toward a destination. */
+  getRoutes(destinationId: string): RouteEntry[] {
+    const entries = this.routes.get(destinationId);
+    return entries ? entries.map(r => ({ ...r })) : [];
+  }
+
+  /**
+   * Prune stale routes whose lastConfirmedAt is older than ttlMs.
+   * Returns count of pruned route entries.
+   */
+  pruneStaleRoutes(ttlMs: number): number {
+    const now = Date.now();
+    let removed = 0;
+    for (const [dest, entries] of this.routes.entries()) {
+      const fresh = entries.filter(e => {
+        const confirmed = Date.parse(e.metric.lastConfirmedAt);
+        const stale = !Number.isNaN(confirmed) && now - confirmed > ttlMs;
+        if (stale) removed++;
+        return !stale;
+      });
+      if (fresh.length === 0) {
+        this.routes.delete(dest);
+      } else {
+        this.routes.set(dest, fresh);
+      }
+    }
+    return removed;
   }
 
   // ---------------------------------------------------------------------------

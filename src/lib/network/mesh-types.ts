@@ -47,6 +47,8 @@ export interface NeighborEntry {
    * Absent when no signal data is available.
    */
   signalQuality?: number;
+  /** Whether the neighbor is currently considered active/reachable. */
+  active?: boolean;
 }
 
 // ---------------------------------------------------------------------------

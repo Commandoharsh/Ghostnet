@@ -30,15 +30,60 @@ export class NeighborTable {
     adapterId: string,
     transportKind: TransportKind,
     signalQuality?: number,
-  ): void {
-    if (!nodeId || !adapterId) return;
+  ): boolean {
+    if (!nodeId?.trim() || !adapterId?.trim()) return false;
+    const existing = this.entries.get(nodeId);
     this.entries.set(nodeId, {
       nodeId,
       adapterId,
       transportKind,
       lastSeenAt: new Date().toISOString(),
-      signalQuality,
+      signalQuality: signalQuality !== undefined ? Math.max(0, Math.min(1, signalQuality)) : undefined,
+      active: existing ? existing.active ?? true : true,
     });
+    return true;
+  }
+
+  /**
+   * Mark a neighbor as inactive (e.g. unreachable).
+   */
+  markInactive(nodeId: string): boolean {
+    const entry = this.entries.get(nodeId);
+    if (!entry) return false;
+    entry.active = false;
+    return true;
+  }
+
+  /**
+   * Mark a neighbor as active.
+   */
+  markActive(nodeId: string): boolean {
+    const entry = this.entries.get(nodeId);
+    if (!entry) return false;
+    entry.active = true;
+    return true;
+  }
+
+  /**
+   * Check if a neighbor entry is stale (last seen exceeds ttlMs).
+   */
+  isStale(nodeId: string): boolean {
+    const entry = this.entries.get(nodeId);
+    if (!entry) return true;
+    return this.isExpired(entry);
+  }
+
+  /**
+   * Identify all stale neighbors without pruning them immediately.
+   */
+  getStaleNeighbors(): NeighborEntry[] {
+    const stale: NeighborEntry[] = [];
+    for (const entry of this.entries.values()) {
+      if (this.isExpired(entry)) {
+        stale.push({ ...entry });
+      }
+    }
+    return stale;
   }
 
   /**
