@@ -81,19 +81,26 @@ import type { TransportMessage } from "../../src/lib/network/types";
 const wait = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 
 function makePacket(overrides: Partial<LoRaPacket> = {}): LoRaPacket {
-  const payload = new Uint8Array([0x01, 0x02, 0x03, 0x04]);
-  return {
+  const defaultPayload = new Uint8Array([0x01, 0x02, 0x03, 0x04]);
+  const packet = {
     version: LORA_PROTOCOL_VERSION,
     flags: 0,
     fragmentIndex: 0,
     totalFragments: 1,
-    payloadLength: payload.length,
-    crc16: crc16(payload),
+    payloadLength: defaultPayload.length,
+    crc16: crc16(defaultPayload),
     hopCount: 0,
     maxHops: 8,
     sequenceNumber: 0x00112233,
-    payload,
+    payload: defaultPayload,
     ...overrides,
+  };
+
+  // Keep derived metadata consistent when a test replaces the payload.
+  return {
+    ...packet,
+    payloadLength: packet.payload.length,
+    crc16: crc16(packet.payload),
   };
 }
 
@@ -253,6 +260,59 @@ test("lora-codec: rejects oversized packet", () => {
   assert.throws(
     () => encodeLoRaPacket(makePacket({ payload: bigPayload, payloadLength: 500, crc16: crc16(bigPayload) }), 100),
     (e: unknown) => e instanceof LoRaPacketCodecError && /exceeds maximum/.test((e as Error).message),
+  );
+});
+
+test("lora-codec: rejects unsupported version on encode", () => {
+  assert.throws(
+    () => encodeLoRaPacket(makePacket({ version: 2 })),
+    (e: unknown) => e instanceof LoRaPacketCodecError && /version/i.test((e as Error).message),
+  );
+});
+
+test("lora-codec: rejects unknown flag bits", () => {
+  assert.throws(
+    () => encodeLoRaPacket(makePacket({ flags: 0x80 })),
+    (e: unknown) => e instanceof LoRaPacketCodecError && /flag/i.test((e as Error).message),
+  );
+});
+
+test("lora-codec: rejects inconsistent fragment flags", () => {
+  assert.throws(
+    () => encodeLoRaPacket(makePacket({ totalFragments: 2, fragmentIndex: 0 })),
+    (e: unknown) => e instanceof LoRaPacketCodecError && /fragment flag/i.test((e as Error).message),
+  );
+});
+
+test("lora-codec: rejects stale payload length metadata", () => {
+  assert.throws(
+    () => encodeLoRaPacket(makePacket({ payloadLength: 99 })),
+    (e: unknown) => e instanceof LoRaPacketCodecError && /payload length metadata/i.test((e as Error).message),
+  );
+});
+
+test("lora-codec: rejects trailing bytes beyond declared payload", () => {
+  const encoded = encodeLoRaPacket(makePacket());
+  const withTrailingByte = new Uint8Array(encoded.length + 1);
+  withTrailingByte.set(encoded);
+  withTrailingByte[withTrailingByte.length - 1] = 0xaa;
+  assert.throws(
+    () => decodeLoRaPacket(withTrailingByte),
+    (e: unknown) => e instanceof LoRaPacketCodecError && /payload length mismatch/i.test((e as Error).message),
+  );
+});
+
+test("lora-codec: rejects invalid maximum packet size", () => {
+  assert.throws(
+    () => encodeLoRaPacket(makePacket(), LORA_HEADER_SIZE - 1),
+    (e: unknown) => e instanceof LoRaPacketCodecError && /maximum packet size/i.test((e as Error).message),
+  );
+});
+
+test("lora-codec: rejects non-integer sequence numbers", () => {
+  assert.throws(
+    () => encodeLoRaPacket(makePacket({ sequenceNumber: 1.5 })),
+    (e: unknown) => e instanceof LoRaPacketCodecError && /sequence number/i.test((e as Error).message),
   );
 });
 
@@ -439,7 +499,7 @@ test("lora-reassembly: bounded concurrent assemblies — evicts oldest", () => {
 // ---------------------------------------------------------------------------
 
 test("lora-simulator: node registers and transmits a packet", async () => {
-  const sim = new LoRaSimulator({ baseLatencyMs: 10 });
+  const sim = new LoRaSimulator({ baseLatencyMs: 10, random: () => 0 });
   const nodeA = sim.addNode("sim-A", 0, 0, 100);
   const nodeB = sim.addNode("sim-B", 50, 0, 100);
 
@@ -814,13 +874,14 @@ test("serial-adapter: receives incoming packet from ESP32 RECEIVED event", async
   });
 
   const packets = fragmentPayload("inbound-001", innerPayload, 0, 8, false, { maxFragmentPayloadBytes: 200 });
-  const rawPacketBytes = packets[0];
 
   const received: TransportMessage[] = [];
   adapter.onReceive(msg => received.push(msg));
 
-  // Inject the raw packet bytes directly into the adapter.
-  adapter.ingestRawPacket(rawPacketBytes);
+  // Inject every fragment, as a real serial receive stream would.
+  for (const rawPacketBytes of packets) {
+    adapter.ingestRawPacket(rawPacketBytes);
+  }
 
   // ingestRawPacket is synchronous — received should already be populated.
   assert.equal(received.length, 1, "Must receive reassembled message");
