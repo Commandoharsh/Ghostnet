@@ -1,9 +1,32 @@
+# Node.js
 node_modules/
+
+# Next.js
 .next/
 out/
+
+# Environment
 .env
 .env.*
 !.env.example
+
+# Logs
 *.log
+
+# TypeScript
 *.tsbuildinfo
+
+# Android / Gradle
+.gradle/
+**/.gradle/
+**/build/
+local.properties
+*.iml
+
+# IDE
+.idea/
+.vscode/
+
+# OS
 .DS_Store
+Thumbs.db
