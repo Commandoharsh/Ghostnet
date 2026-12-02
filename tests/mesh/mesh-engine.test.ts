@@ -298,7 +298,7 @@ test("ack-tracker: cancel removes pending entry without firing callbacks", async
 // ---------------------------------------------------------------------------
 
 test("retry-manager: enqueue and tick triggers retry attempt", async () => {
-  const manager = new RetryManager({ maxAttempts: 2, retryIntervalMs: 30 });
+  const manager = new RetryManager({ maxAttempts: 2, retryIntervalMs: 30, jitterMs: 0 });
   const msg = makeMsg("retry-001", "GN-A", "GN-C");
   manager.enqueue(msg, "sim-a");
 
@@ -314,7 +314,7 @@ test("retry-manager: enqueue and tick triggers retry attempt", async () => {
 });
 
 test("retry-manager: exhausted retries triggers exhausted callback", async () => {
-  const manager = new RetryManager({ maxAttempts: 1, retryIntervalMs: 20 });
+  const manager = new RetryManager({ maxAttempts: 1, retryIntervalMs: 20, jitterMs: 0, maxDelayMs: 20 });
   const msg = makeMsg("retry-exhaust", "GN-A", "GN-C");
   manager.enqueue(msg, "sim-a");
 
@@ -330,7 +330,7 @@ test("retry-manager: exhausted retries triggers exhausted callback", async () =>
 });
 
 test("retry-manager: successful retry removes record", async () => {
-  const manager = new RetryManager({ maxAttempts: 3, retryIntervalMs: 20 });
+  const manager = new RetryManager({ maxAttempts: 3, retryIntervalMs: 20, jitterMs: 0, maxDelayMs: 20 });
   const msg = makeMsg("retry-success", "GN-A", "GN-C");
   manager.enqueue(msg, "sim-a");
 

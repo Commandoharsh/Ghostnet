@@ -29,7 +29,7 @@ function createRetryMsg(id: string, expiryOffsetMs = 60_000): TransportMessage {
 }
 
 test("retry-manager: enqueue and tick triggers retry attempt", async () => {
-  const rm = new RetryManager({ maxAttempts: 3, retryIntervalMs: 20 });
+  const rm = new RetryManager({ maxAttempts: 3, retryIntervalMs: 20, jitterMs: 0 });
   const msg = createRetryMsg("retry-001");
 
   const enqueued = rm.enqueue(msg, "sim-adapter-1");
@@ -58,7 +58,7 @@ test("retry-manager: enqueue and tick triggers retry attempt", async () => {
 
 test("retry-manager: retry limits are enforced and attempt counts are accurate", async () => {
   const maxAttempts = 3;
-  const rm = new RetryManager({ maxAttempts, retryIntervalMs: 10 });
+  const rm = new RetryManager({ maxAttempts, retryIntervalMs: 10, jitterMs: 0, maxDelayMs: 10 });
   const msg = createRetryMsg("retry-count-001");
   rm.enqueue(msg, "adapter-1");
 
@@ -87,7 +87,7 @@ test("retry-manager: retry limits are enforced and attempt counts are accurate",
 });
 
 test("retry-manager: successful delivery stops retries immediately", async () => {
-  const rm = new RetryManager({ maxAttempts: 5, retryIntervalMs: 10 });
+  const rm = new RetryManager({ maxAttempts: 5, retryIntervalMs: 10, jitterMs: 0, maxDelayMs: 10 });
   const msg = createRetryMsg("stop-retries-001");
   rm.enqueue(msg, "adapter-1");
 
@@ -115,7 +115,7 @@ test("retry-manager: successful delivery stops retries immediately", async () =>
 });
 
 test("retry-manager: expired messages are silently dropped without retrying", async () => {
-  const rm = new RetryManager({ maxAttempts: 3, retryIntervalMs: 10 });
+  const rm = new RetryManager({ maxAttempts: 3, retryIntervalMs: 10, jitterMs: 0, maxDelayMs: 10 });
   // Message already expired
   const expiredMsg = createRetryMsg("expired-retry-001", -500);
   rm.enqueue(expiredMsg, "adapter-1");
@@ -136,7 +136,7 @@ test("retry-manager: expired messages are silently dropped without retrying", as
 
 test("retry-manager: unavailable routes do not cause uncontrolled or infinite retry loops", async () => {
   const maxAttempts = 2;
-  const rm = new RetryManager({ maxAttempts, retryIntervalMs: 10 });
+  const rm = new RetryManager({ maxAttempts, retryIntervalMs: 10, jitterMs: 0, maxDelayMs: 10 });
   const msg = createRetryMsg("no-loop-001");
   rm.enqueue(msg, "non-existent-adapter");
 

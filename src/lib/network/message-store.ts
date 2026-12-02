@@ -48,6 +48,11 @@ export class InMemoryMessageStore implements MessageStore {
     return count;
   }
 
+  /** List all stored message IDs (Phase 9 extension for sync). */
+  listIds(): string[] {
+    return [...this.store.keys()];
+  }
+
   size(): number {
     return this.store.size;
   }
