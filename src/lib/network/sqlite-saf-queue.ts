@@ -40,11 +40,49 @@ import type { TransportMessage } from "./types";
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type BetterSqlite3Database = any;
 
+function wrapNodeSqlite(db: BetterSqlite3Database): BetterSqlite3Database {
+  return {
+    exec: (sql: string) => db.exec(sql),
+    prepare: (sql: string) => db.prepare(sql),
+    close: () => db.close(),
+    transaction: <T extends (...args: never[]) => unknown>(fn: T): T => {
+      return ((...args: Parameters<T>) => {
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          const result = fn(...args);
+          db.exec("COMMIT");
+          return result;
+        } catch (err) {
+          try {
+            db.exec("ROLLBACK");
+          } catch {
+            // Best-effort rollback.
+          }
+          throw err;
+        }
+      }) as T;
+    },
+  };
+}
+
 function requireDatabase(path: string): BetterSqlite3Database {
   // Dynamic require keeps Next.js bundler from tree-shaking the module out.
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const Database = require("better-sqlite3") as (path: string, opts?: object) => BetterSqlite3Database;
-  return new (Database as unknown as new (path: string, opts?: object) => BetterSqlite3Database)(path, {});
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const Database = require("better-sqlite3") as (path: string, opts?: object) => BetterSqlite3Database;
+    return new (Database as unknown as new (path: string, opts?: object) => BetterSqlite3Database)(path, {});
+  } catch (betterSqliteErr) {
+    // Fall back to Node.js built-in node:sqlite (Node 22.5+) when better-sqlite3 native bindings are unavailable.
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { DatabaseSync } = require("node:sqlite") as {
+        DatabaseSync: new (path: string) => BetterSqlite3Database;
+      };
+      return wrapNodeSqlite(new DatabaseSync(path));
+    } catch {
+      throw betterSqliteErr;
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -59,7 +97,7 @@ interface SAFRow {
   attempt_count: number;
   max_attempts: number;
   state: string;
-  payload: Buffer;
+  payload: Buffer | Uint8Array;
 }
 
 // ---------------------------------------------------------------------------
@@ -280,8 +318,8 @@ export class SQLiteSAFQueue implements PersistentMessageQueue {
   async purgeExpired(): Promise<number> {
     try {
       const now = new Date().toISOString();
-      const info = this.stmtPurgeExpired.run(now) as { changes: number };
-      return info.changes;
+      const info = this.stmtPurgeExpired.run(now) as { changes: number | bigint };
+      return Number(info.changes);
     } catch (err) {
       throw new Error(
         `SQLiteSAFQueue.purgeExpired: ${err instanceof Error ? err.message : String(err)}`,
@@ -339,8 +377,8 @@ export class SQLiteSAFQueue implements PersistentMessageQueue {
     return Buffer.from(JSON.stringify(obj), "utf8");
   }
 
-  private deserializeMessage(buf: Buffer): TransportMessage {
-    const obj = JSON.parse(buf.toString("utf8")) as {
+  private deserializeMessage(buf: Buffer | Uint8Array): TransportMessage {
+    const obj = JSON.parse(Buffer.from(buf).toString("utf8")) as {
       messageId: string;
       sourceNodeId: string;
       destinationNodeId?: string;

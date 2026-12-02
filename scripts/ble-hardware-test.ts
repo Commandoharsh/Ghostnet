@@ -8,7 +8,7 @@ if (role !== "host" && role !== "client") throw new Error("Usage: tsx scripts/bl
 const nodeId = `${role}-${process.env.GHOSTNET_NODE_ID ?? process.pid}`;
 const driver: BleGattDriver = role === "host"
   ? new NativeBlePeripheralDriver({ localName: "GhostNet" })
-  : new NativeBleCentralDriver({ deviceNamePrefix: "GhostNet", scanTimeoutMs: 30000 });
+  : new NativeBleCentralDriver({ scanTimeoutMs: 30000 });
 const transport = new BleTransportAdapter({ id: `ble-${role}`, driver, mtu: Number(process.env.GHOSTNET_BLE_MTU ?? 20), writeDelayMs: 8 });
 const makeMessage = (destinationNodeId: string, text: string): TransportMessage => ({
   messageId: `${nodeId}-${Date.now()}`, sourceNodeId: nodeId, destinationNodeId,

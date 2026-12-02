@@ -30,6 +30,9 @@ import android.widget.EditText
 import android.widget.Toast
 import java.nio.charset.StandardCharsets
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class MainActivity : Activity() {
     private val serviceUuid = UUID.fromString(GhostNetProtocol.SERVICE_UUID)
@@ -41,7 +44,12 @@ class MainActivity : Activity() {
     private var gattServer: BluetoothGattServer? = null
     private var characteristic: BluetoothGattCharacteristic? = null
     private var advertiser = false
+    private var advertisingWithScanResponse = true
+    private var connectedDevice: BluetoothDevice? = null
     private var subscribedDevice: BluetoothDevice? = null
+    private val txExecutor = Executors.newSingleThreadExecutor()
+    @Volatile private var notifyLatch: CountDownLatch? = null
+    @Volatile private var lastNotifyStatus: Int = BluetoothGatt.GATT_FAILURE
     private val reassembler = GhostNetProtocol.Reassembler()
     private var nodeId = "android-${System.currentTimeMillis().toString(16)}"
     private val pendingPermissions = arrayOf(Manifest.permission.BLUETOOTH_ADVERTISE, Manifest.permission.BLUETOOTH_CONNECT)
@@ -109,17 +117,25 @@ class MainActivity : Activity() {
         catch (e: Exception) { log("Start error: ${e.message}"); updateStatus("BLE start failed") }
     }
 
-    private fun beginAdvertising() {
+    private fun beginAdvertising(includeScanResponse: Boolean = true) {
         try {
             val adapter = (getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
             val settings = AdvertiseSettings.Builder()
                 .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
                 .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
                 .setConnectable(true).setTimeout(0).build()
-            // Include the local name because the Windows Noble driver filters for the "GhostNet" prefix.
-            val data = AdvertiseData.Builder().setIncludeDeviceName(true).addServiceUuid(ParcelUuid(serviceUuid)).build()
-            adapter.bluetoothLeAdvertiser?.startAdvertising(settings, data, advertiseCallback)
+            // Keep the primary advertising packet within 31 bytes (flags + 128-bit UUID = 21 bytes);
+            // placing the device name here overflows 31 bytes and triggers ADVERTISE_FAILED_DATA_TOO_LARGE (code 1).
+            val data = AdvertiseData.Builder().setIncludeDeviceName(false).addServiceUuid(ParcelUuid(serviceUuid)).build()
+            val leAdvertiser = adapter.bluetoothLeAdvertiser
                 ?: run { updateStatus("BLE advertiser unavailable"); return }
+            advertisingWithScanResponse = includeScanResponse
+            if (includeScanResponse) {
+                val scanResponse = AdvertiseData.Builder().setIncludeDeviceName(true).build()
+                leAdvertiser.startAdvertising(settings, data, scanResponse, advertiseCallback)
+            } else {
+                leAdvertiser.startAdvertising(settings, data, advertiseCallback)
+            }
             advertiser = true
             updateStatus("Starting GhostNet advertising…")
         } catch (e: Exception) {
@@ -130,9 +146,20 @@ class MainActivity : Activity() {
 
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
-            runOnUiThread { updateStatus("ADVERTISING — GhostNet service active") ; log("Advertising service UUID ${GhostNetProtocol.SERVICE_UUID}") }
+            runOnUiThread {
+                updateStatus("ADVERTISING — GhostNet service active")
+                log("Advertising service UUID ${GhostNetProtocol.SERVICE_UUID} (scanResponse=$advertisingWithScanResponse)")
+            }
         }
         override fun onStartFailure(errorCode: Int) {
+            if (errorCode == ADVERTISE_FAILED_DATA_TOO_LARGE && advertisingWithScanResponse) {
+                runOnUiThread {
+                    log("Advertising data too large with device name; retrying UUID-only advertising")
+                    beginAdvertising(includeScanResponse = false)
+                }
+                return
+            }
+            advertiser = false
             runOnUiThread { updateStatus("Advertising failed: code $errorCode"); log("Advertising failure code $errorCode") }
         }
     }
@@ -147,8 +174,18 @@ class MainActivity : Activity() {
 
         override fun onConnectionStateChange(device: BluetoothDevice, statusCode: Int, newState: Int) {
             runOnUiThread {
-                if (newState == BluetoothProfile.STATE_CONNECTED) { subscribedDevice = device; updateStatus("CONNECTED — ${device.address}"); log("Laptop connected") }
-                else if (newState == BluetoothProfile.STATE_DISCONNECTED) { if (subscribedDevice == device) subscribedDevice = null; updateStatus(if (advertiser) "ADVERTISING — waiting for laptop" else "Disconnected"); log("Central disconnected") }
+                if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    connectedDevice = device
+                    updateStatus("CONNECTED — ${device.address} (waiting for subscribe)")
+                    log("Central connected: ${device.address}")
+                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    if (connectedDevice?.address == device.address) connectedDevice = null
+                    if (subscribedDevice?.address == device.address) subscribedDevice = null
+                    lastNotifyStatus = BluetoothGatt.GATT_FAILURE
+                    notifyLatch?.countDown()
+                    updateStatus(if (advertiser) "ADVERTISING — waiting for central" else "Disconnected")
+                    log("Central disconnected: ${device.address}")
+                }
             }
         }
 
@@ -173,46 +210,83 @@ class MainActivity : Activity() {
             if (desc.uuid == cccdUuid) {
                 val enabled = value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) ||
                     value.contentEquals(BluetoothGattDescriptor.ENABLE_INDICATION_VALUE)
+                connectedDevice = device
                 subscribedDevice = if (enabled) device else null
                 if (responseNeeded) gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, value)
-                runOnUiThread { log(if (enabled) "Central subscribed to notifications" else "Central unsubscribed from notifications") }
+                runOnUiThread {
+                    updateStatus(if (enabled) "SUBSCRIBED — ${device.address}" else "CONNECTED — ${device.address} (unsubscribed)")
+                    log(if (enabled) "Central subscribed to notifications" else "Central unsubscribed from notifications")
+                }
             } else if (responseNeeded) gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED, 0, null)
+        }
+
+        override fun onNotificationSent(device: BluetoothDevice, status: Int) {
+            lastNotifyStatus = status
+            notifyLatch?.countDown()
         }
     }
 
     private fun sendMessage(text: String) {
         val peer = subscribedDevice
-        if (peer == null) { log("Cannot send: laptop is not connected/subscribed"); return }
+        if (peer == null) {
+            if (connectedDevice != null) log("Cannot send: central connected, waiting for CCCD notification subscription")
+            else log("Cannot send: central is not connected/subscribed")
+            return
+        }
         sendEnvelope("laptop-node", text)
     }
 
     private fun sendEnvelope(destination: String, text: String) {
-        val now = System.currentTimeMillis()
-        val id = "android-${now}"
-        val envelope = GhostNetProtocol.Envelope(
-            messageId = id, sourceNodeId = nodeId, destinationNodeId = destination,
-            createdAtMs = now, expiresAtMs = now + 60_000, hopCount = 0, maxHops = 4,
-            payload = text.toByteArray(StandardCharsets.UTF_8)
-        )
-        try {
-            val packet = GhostNetProtocol.encode(envelope)
-            val frames = GhostNetProtocol.fragment(id, packet, 20)
-            frames.forEachIndexed { index, frame ->
-                val ch = characteristic ?: throw IllegalStateException("GATT characteristic unavailable")
-                if (Build.VERSION.SDK_INT >= 33) {
-                    val result = gattServer?.notifyCharacteristicChanged(subscribedDevice, ch, false, frame)
-                    if (result != BluetoothGatt.GATT_SUCCESS) throw IllegalStateException("BLE notify failed: $result")
-                } else {
-                    @Suppress("DEPRECATION")
-                    ch.value = frame
-                    @Suppress("DEPRECATION")
-                    val accepted = gattServer?.notifyCharacteristicChanged(subscribedDevice, ch, false) ?: false
-                    if (!accepted) throw IllegalStateException("BLE notify rejected")
+        val peer = subscribedDevice ?: run {
+            log("Cannot send: central is not connected/subscribed")
+            return
+        }
+        txExecutor.execute {
+            val now = System.currentTimeMillis()
+            val id = "android-${now}"
+            val envelope = GhostNetProtocol.Envelope(
+                messageId = id, sourceNodeId = nodeId, destinationNodeId = destination,
+                createdAtMs = now, expiresAtMs = now + 60_000, hopCount = 0, maxHops = 4,
+                payload = text.toByteArray(StandardCharsets.UTF_8)
+            )
+            try {
+                val packet = GhostNetProtocol.encode(envelope)
+                val frames = GhostNetProtocol.fragment(id, packet, 20)
+                frames.forEach { frame ->
+                    val server = gattServer ?: throw IllegalStateException("GATT server closed")
+                    val ch = characteristic ?: throw IllegalStateException("GATT characteristic unavailable")
+                    val latch = CountDownLatch(1)
+                    notifyLatch = latch
+                    lastNotifyStatus = BluetoothGatt.GATT_FAILURE
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        val result = server.notifyCharacteristicChanged(peer, ch, false, frame)
+                        if (result != BluetoothGatt.GATT_SUCCESS) {
+                            notifyLatch = null
+                            throw IllegalStateException("BLE notify failed: $result")
+                        }
+                    } else {
+                        @Suppress("DEPRECATION")
+                        ch.value = frame
+                        @Suppress("DEPRECATION")
+                        val accepted = server.notifyCharacteristicChanged(peer, ch, false)
+                        if (!accepted) {
+                            notifyLatch = null
+                            throw IllegalStateException("BLE notify rejected")
+                        }
+                    }
+                    val completed = latch.await(2000, TimeUnit.MILLISECONDS)
+                    notifyLatch = null
+                    if (!completed) throw IllegalStateException("BLE notification timed out")
+                    if (lastNotifyStatus != BluetoothGatt.GATT_SUCCESS) {
+                        throw IllegalStateException("BLE notification status: $lastNotifyStatus")
+                    }
                 }
-                if (index < frames.lastIndex) Thread.sleep(8)
+                log("TX to $destination: $text (${frames.size} fragments)")
+            } catch (e: Exception) {
+                notifyLatch = null
+                log("TX error: ${e.message}")
             }
-            log("TX to $destination: $text (${frames.size} fragments)")
-        } catch (e: Exception) { log("TX error: ${e.message}") }
+        }
     }
 
     private fun stopBle() {
@@ -220,9 +294,12 @@ class MainActivity : Activity() {
             val adapter = (getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
             if (advertiser) adapter.bluetoothLeAdvertiser?.stopAdvertising(advertiseCallback)
             advertiser = false
+            notifyLatch?.countDown()
+            notifyLatch = null
             gattServer?.close()
             gattServer = null
             characteristic = null
+            connectedDevice = null
             subscribedDevice = null
             updateStatus("Stopped")
         } catch (e: Exception) { log("Stop error: ${e.message}") }
@@ -235,5 +312,9 @@ class MainActivity : Activity() {
         }
     }
 
-    override fun onDestroy() { stopBle(); super.onDestroy() }
+    override fun onDestroy() {
+        stopBle()
+        txExecutor.shutdownNow()
+        super.onDestroy()
+    }
 }
