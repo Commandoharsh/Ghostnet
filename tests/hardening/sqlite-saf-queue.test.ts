@@ -211,7 +211,7 @@ test("sqlite-saf: pending messages survive a 'restart' (new instance, same file)
   }
 });
 
-test("sqlite-saf: forwarded entries are not returned as pending after restart", () => {
+test("sqlite-saf: forwarded entries are not returned as pending after restart", async () => {
   const dbPath = tempDbPath();
   try {
     const q1 = new SQLiteSAFQueue(dbPath);
@@ -221,11 +221,10 @@ test("sqlite-saf: forwarded entries are not returned as pending after restart", 
     q1.close();
 
     const q2 = new SQLiteSAFQueue(dbPath);
-    q2.listByState("pending").then(pending => {
-      assert.equal(pending.length, 1);
-      assert.equal(pending[0].message.messageId, "sq-recover-002");
-      q2.close();
-    });
+    const pending = await q2.listByState("pending");
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].message.messageId, "sq-recover-002");
+    q2.close();
   } finally {
     try { fs.unlinkSync(dbPath); } catch { /* ignore */ }
   }

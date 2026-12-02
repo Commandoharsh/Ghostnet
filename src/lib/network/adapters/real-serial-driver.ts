@@ -100,11 +100,17 @@ export class RealSerialDriver implements SerialPortDriver {
     if (this._isOpen) {
       throw new Error(`RealSerialDriver: port is already open (${this.config?.path})`);
     }
+    if (!config?.path?.trim() || !Number.isInteger(config.baudRate) || config.baudRate <= 0) {
+      throw new Error("RealSerialDriver: a non-empty port path and positive integer baudRate are required");
+    }
+    // A close/error event can leave a stale native port reference behind.
+    // Release it before opening a replacement connection.
+    if (this.port) await this.close();
 
     const SerialPortCtor: SerialPortFactory = this.factory ?? requireSerialPort().SerialPort;
 
     return new Promise<void>((resolve, reject) => {
-      this.port = new SerialPortCtor({
+      const port = new SerialPortCtor({
         path: config.path,
         baudRate: config.baudRate,
         dataBits: config.dataBits ?? 8,
@@ -112,39 +118,59 @@ export class RealSerialDriver implements SerialPortDriver {
         parity: config.parity ?? "none",
         autoOpen: false,
       });
-
+      this.port = port;
       this.config = { ...config };
+      let settled = false;
+
+      const failOpen = (error: Error): void => {
+        if (settled) return;
+        settled = true;
+        this._isOpen = false;
+        if (this.port === port) {
+          this.port = null;
+          this.config = null;
+        }
+        // Best-effort cleanup of a partially opened native port.
+        try {
+          if (port.isOpen) port.close(() => {});
+        } catch { /* ignore cleanup errors */ }
+        reject(new Error(`RealSerialDriver: failed to open ${config.path}: ${error.message}`));
+      };
 
       // Wire events before calling open().
-      this.port.on("data", (chunk: Buffer) => {
+      port.on("data", (chunk: Buffer) => {
         this.dispatchData(new Uint8Array(chunk));
       });
 
-      this.port.on("error", (err: Error) => {
-        // 'error' fires for I/O errors after open.
-        if (!this._isOpen) {
-          // If we haven't resolved yet, the open itself failed.
-          reject(err);
-        }
-        this.dispatchError(err);
+      port.on("error", (err: Error) => {
+        if (!settled) failOpen(err);
+        else this.dispatchError(err);
       });
 
-      this.port.on("close", () => {
-        if (this._isOpen) {
+      port.on("close", () => {
+        if (!settled) {
+          failOpen(new Error("port closed before open completed"));
+        } else if (this._isOpen) {
           this._isOpen = false;
           // Surface disconnection as an error so the adapter can recover.
           this.dispatchError(new Error(`RealSerialDriver: port ${config.path} disconnected unexpectedly`));
         }
       });
 
-      this.port.open((err: Error | null) => {
-        if (err) {
-          reject(new Error(`RealSerialDriver: failed to open ${config.path}: ${err.message}`));
-          return;
-        }
-        this._isOpen = true;
-        resolve();
-      });
+      try {
+        port.open((err: Error | null) => {
+          if (err) {
+            failOpen(err);
+            return;
+          }
+          if (settled) return;
+          settled = true;
+          this._isOpen = true;
+          resolve();
+        });
+      } catch (error) {
+        failOpen(error instanceof Error ? error : new Error(String(error)));
+      }
     });
   }
 

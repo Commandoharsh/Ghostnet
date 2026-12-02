@@ -11,22 +11,24 @@
  * │ Byte 2    │ Version (0x01)                                                │
  * │ Byte 3    │ Fragment index (0–254)                                        │
  * │ Byte 4    │ Total fragment count (1–255)                                  │
- * │ Byte 5-12 │ Original message ID (first 8 bytes UTF-8, zero-padded)        │
- * │ Byte 13-16│ CRC-32 of this fragment's payload data                       │
- * │ Byte 17+  │ Fragment payload data                                         │
+ * │ Byte 5-20 │ 64-bit message-ID fingerprint (16 ASCII hex bytes)            │
+ * │ Byte 21-24│ CRC-32 of this fragment's payload data                       │
+ * │ Byte 25   │ Reserved (zero)                                               │
+ * │ Byte 26+  │ Fragment payload data                                         │
  * └──────────────────────────────────────────────────────────────────────────┘
  *
  * Design constraints:
- *   - Maximum 255 fragments per message (limits max message size to ~60 KB
- *     at 240-byte MTU with 18-byte fragment header).
- *   - Reassembly state is bounded in memory: maxPendingMessages and
- *     reassemblyTimeoutMs prevent DoS via fragment flooding.
- *   - CRC-32 integrity check on each fragment before acceptance.
+ *   - Maximum 255 fragments per message (limits max message size to ~54 KB
+ *     at 240-byte MTU with a 26-byte fragment header).
+ *   - Reassembly state is bounded in memory: maxPendingMessages, maxFragmentBytes,
+ *     maxBufferedBytes, and reassemblyTimeoutMs constrain fragment flooding.
+ *   - CRC-32 corruption check on each fragment before acceptance (not authentication).
  *   - Duplicate fragments are silently discarded.
  *   - Missing fragments are detected on timeout; partial state is discarded.
  *   - Fragment indices are validated: out-of-range values are rejected.
  *   - Total-count consistency: fragments declaring different total counts for
- *     the same message ID are rejected (prevents spoofing).
+ *     the same fingerprint are rejected.
+ *   - v2 framing is intentionally versioned separately from the old 18-byte v1 header.
  *
  * This module is intentionally independent of the codec, adapter, and mesh
  * engine layers.  Callers (e.g. LoRaSerialAdapter) integrate it as a
@@ -63,17 +65,17 @@ export function crc32(data: Uint8Array): number {
 
 export const FRAG_MAGIC_1 = 0x47; // 'G'
 export const FRAG_MAGIC_2 = 0x46; // 'F'
-export const FRAG_VERSION = 0x01;
-export const FRAG_HEADER_SIZE = 18; // bytes
+export const FRAG_VERSION = 0x02; // v2: 26-byte header with 64-bit message-ID fingerprint
+export const FRAG_HEADER_SIZE = 26; // bytes
 export const FRAG_MAX_COUNT = 255;
-export const FRAG_MSG_ID_BYTES = 8; // bytes of message ID embedded in header
+export const FRAG_MSG_ID_BYTES = 16; // ASCII hex encoding of a 64-bit ID fingerprint
 
 // ---------------------------------------------------------------------------
 // Fragment types
 // ---------------------------------------------------------------------------
 
 export interface FragmentHeader {
-  /** Short message ID (first FRAG_MSG_ID_BYTES bytes of the full ID, zero-padded). */
+  /** 64-bit non-cryptographic fingerprint of the original message ID, encoded as 16 hex characters. */
   messageIdShort: string;
   /** Zero-based index of this fragment. */
   index: number;
@@ -115,19 +117,18 @@ function encodeFragmentHeader(
   buf[3] = header.index & 0xff;
   buf[4] = header.total & 0xff;
 
-  // Embed up to FRAG_MSG_ID_BYTES bytes of the message ID (ASCII/UTF-8).
-  const textEncoder = new TextEncoder();
-  const idBytes = textEncoder.encode(header.messageIdShort);
-  for (let i = 0; i < FRAG_MSG_ID_BYTES; i++) {
-    buf[5 + i] = i < idBytes.length ? idBytes[i] : 0;
-  }
+  // Fingerprint is fixed-width ASCII hex and does not expose/truncate a
+  // potentially non-ASCII message ID directly in the radio frame.
+  const idBytes = new TextEncoder().encode(header.messageIdShort);
+  if (idBytes.length !== FRAG_MSG_ID_BYTES) throw new Error("Invalid fragment message ID fingerprint");
+  buf.set(idBytes, 5);
 
   // CRC-32 of payload bytes.
   const checksum = header.crc32 !== 0 ? header.crc32 : crc32(payloadBytes);
-  view.setUint32(13, checksum, false);
+  view.setUint32(21, checksum, false);
 
-  // Byte 17 is reserved; set to 0.
-  buf[17] = 0;
+  // Byte 25 is reserved; set to 0.
+  buf[25] = 0;
 }
 
 /**
@@ -145,14 +146,10 @@ function decodeFragmentHeader(buf: Uint8Array): FragmentHeader | null {
   if (total === 0 || index >= total) return null; // invalid indices
 
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  const checksum = view.getUint32(13, false);
-
-  const textDecoder = new TextDecoder();
+  const checksum = view.getUint32(21, false);
   const idBytes = buf.subarray(5, 5 + FRAG_MSG_ID_BYTES);
-  // Trim trailing null bytes.
-  let idEnd = FRAG_MSG_ID_BYTES;
-  while (idEnd > 0 && idBytes[idEnd - 1] === 0) idEnd--;
-  const messageIdShort = textDecoder.decode(idBytes.subarray(0, idEnd));
+  const messageIdShort = new TextDecoder().decode(idBytes);
+  if (!/^[0-9a-f]{16}$/.test(messageIdShort)) return null;
 
   return { messageIdShort, index, total, crc32: checksum };
 }
@@ -172,7 +169,7 @@ export interface FragmenterConfig {
 /**
  * Split `payload` into one or more transport-sized fragments.
  *
- * @param messageId  Full original message ID (first FRAG_MSG_ID_BYTES used in header).
+ * @param messageId  Full original message ID (fingerprinted into the fragment header).
  * @param payload    Complete message payload bytes.
  * @param mtu        Maximum bytes per fragment packet (including header).
  * @returns          Array of encoded fragment Uint8Arrays, ready for transmission.
@@ -183,6 +180,8 @@ export function fragment(
   payload: Uint8Array,
   mtu = 240,
 ): Uint8Array[] {
+  if (!messageId || !messageId.trim()) throw new Error("Message ID must not be empty");
+  if (!Number.isInteger(mtu) || mtu < 1 || mtu > 65_535) throw new Error("MTU must be an integer between 1 and 65535");
   const maxPayloadPerFragment = mtu - FRAG_HEADER_SIZE;
   if (maxPayloadPerFragment < 1) {
     throw new Error(`MTU (${mtu}) is too small to fit fragment header (${FRAG_HEADER_SIZE} bytes)`);
@@ -199,8 +198,16 @@ export function fragment(
     throw new Error("Payload must not be empty");
   }
 
-  // Short message ID for the header (first FRAG_MSG_ID_BYTES characters).
-  const shortId = messageId.slice(0, FRAG_MSG_ID_BYTES);
+  // A pair of independently seeded 32-bit FNV-1a hashes gives a compact
+  // 64-bit session identifier, avoiding collisions from common shared ID prefixes.
+  const idBytes = new TextEncoder().encode(messageId);
+  const hash32 = (seed: number): number => {
+    let hash = seed >>> 0;
+    for (const byte of idBytes) hash = Math.imul(hash ^ byte, 0x01000193) >>> 0;
+    return hash >>> 0;
+  };
+  const shortId = hash32(0x811c9dc5).toString(16).padStart(8, "0") +
+    hash32(0x9e3779b9).toString(16).padStart(8, "0");
   const fragments: Uint8Array[] = [];
 
   for (let i = 0; i < totalFragments; i++) {
@@ -255,6 +262,10 @@ export interface ReassemblerConfig {
    * Defaults to Date.now.
    */
   now?: () => number;
+  /** Maximum accepted encoded fragment size. Default 240 bytes. */
+  maxFragmentBytes?: number;
+  /** Maximum total fragment payload buffered across all sessions. Default 1 MiB. */
+  maxBufferedBytes?: number;
 }
 
 interface ReassemblySession {
@@ -262,6 +273,7 @@ interface ReassemblySession {
   total: number;
   fragments: (Uint8Array | undefined)[];
   receivedCount: number;
+  bufferedBytes: number;
   startedAtMs: number;
 }
 
@@ -270,11 +282,19 @@ export class Reassembler {
   private readonly maxPending: number;
   private readonly timeoutMs: number;
   private readonly nowFn: () => number;
+  private readonly maxFragmentBytes: number;
+  private readonly maxBufferedBytes: number;
 
   constructor(config: ReassemblerConfig = {}) {
     this.maxPending = config.maxPendingMessages ?? 64;
     this.timeoutMs = config.reassemblyTimeoutMs ?? 30_000;
     this.nowFn = config.now ?? Date.now;
+    this.maxFragmentBytes = config.maxFragmentBytes ?? 240;
+    this.maxBufferedBytes = config.maxBufferedBytes ?? 1_048_576;
+    if (!Number.isInteger(this.maxPending) || this.maxPending < 1) throw new Error("maxPendingMessages must be a positive integer");
+    if (!Number.isFinite(this.timeoutMs) || this.timeoutMs < 1) throw new Error("reassemblyTimeoutMs must be positive");
+    if (!Number.isInteger(this.maxFragmentBytes) || this.maxFragmentBytes < FRAG_HEADER_SIZE + 1) throw new Error("maxFragmentBytes must fit the fragment header and payload");
+    if (!Number.isInteger(this.maxBufferedBytes) || this.maxBufferedBytes < 1) throw new Error("maxBufferedBytes must be a positive integer");
   }
 
   /**
@@ -286,10 +306,12 @@ export class Reassembler {
    *           `null` when the fragment is invalid or was dropped.
    */
   accept(buf: Uint8Array): { done: true; payload: Uint8Array; messageIdShort: string } | { done: false } | null {
+    if (buf.byteLength > this.maxFragmentBytes) return null;
     const header = decodeFragmentHeader(buf);
     if (!header) return null; // invalid header
 
     const fragPayload = buf.subarray(FRAG_HEADER_SIZE);
+    if (fragPayload.byteLength === 0) return null;
 
     // CRC-32 integrity check.
     const actualCrc = crc32(fragPayload);
@@ -320,6 +342,7 @@ export class Reassembler {
         total: header.total,
         fragments: new Array(header.total).fill(undefined),
         receivedCount: 0,
+        bufferedBytes: 0,
         startedAtMs: this.nowFn(),
       };
       this.sessions.set(key, session);
@@ -331,7 +354,12 @@ export class Reassembler {
     // Duplicate fragment — discard.
     if (session.fragments[header.index] !== undefined) return { done: false };
 
+    let totalBuffered = 0;
+    for (const active of this.sessions.values()) totalBuffered += active.bufferedBytes;
+    if (totalBuffered + fragPayload.byteLength > this.maxBufferedBytes) return null;
+
     session.fragments[header.index] = new Uint8Array(fragPayload);
+    session.bufferedBytes += fragPayload.byteLength;
     session.receivedCount++;
 
     // All fragments received?

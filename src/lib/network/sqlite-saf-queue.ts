@@ -86,6 +86,9 @@ export class SQLiteSAFQueue implements PersistentMessageQueue {
   private readonly stmtHas: BetterSqlite3Database;
 
   constructor(dbPath: string, maxSize = 500) {
+    if (!Number.isInteger(maxSize) || maxSize < 1) {
+      throw new Error("SQLiteSAFQueue maxSize must be a positive integer");
+    }
     this.maxSize = maxSize;
 
     try {
@@ -183,38 +186,49 @@ export class SQLiteSAFQueue implements PersistentMessageQueue {
   // ---------------------------------------------------------------------------
 
   async enqueue(entry: SAFEntry): Promise<void> {
-    // Idempotent: skip if already present.
-    const existing = this.stmtHas.get(entry.message.messageId);
-    if (existing) return;
-
-    // Enforce capacity on pending entries.
-    const { cnt } = this.stmtCountPending.get() as { cnt: number };
-    if (cnt >= this.maxSize) {
-      const oldest = this.stmtOldestPending.get() as { message_id: string } | undefined;
-      if (oldest) {
-        this.stmtDeleteOldest.run(oldest.message_id);
-      } else {
-        // No pending entry to evict — queue is full of non-pending entries.
-        return;
-      }
+    if (!entry.message?.messageId || !entry.destinationId) {
+      throw new Error("SQLiteSAFQueue.enqueue: messageId and destinationId are required");
+    }
+    if (!Number.isInteger(entry.attemptCount) || entry.attemptCount < 0 ||
+        !Number.isInteger(entry.maxAttempts) || entry.maxAttempts < 1) {
+      throw new Error("SQLiteSAFQueue.enqueue: invalid retry counters");
+    }
+    if (!Number.isFinite(Date.parse(entry.message.expiresAt)) ||
+        !Number.isFinite(Date.parse(entry.storedAt))) {
+      throw new Error("SQLiteSAFQueue.enqueue: storedAt and expiresAt must be valid timestamps");
     }
 
-    const payload = this.serializeMessage(entry.message);
-
+    // Purge expired rows only under capacity pressure. This keeps the
+    // explicit purgeExpired() operation observable to callers while ensuring
+    // stale entries cannot permanently consume a full queue. Cleanup,
+    // eviction, and insertion remain atomic.
     try {
-      this.stmtInsert.run({
-        message_id: entry.message.messageId,
-        destination: entry.destinationId,
-        stored_at: entry.storedAt,
-        expires_at: entry.message.expiresAt,
-        attempt_count: entry.attemptCount,
-        max_attempts: entry.maxAttempts,
-        state: entry.state,
-        payload,
+      const insertTransaction = this.db.transaction(() => {
+        if (this.stmtHas.get(entry.message.messageId)) return;
+        let { cnt } = this.stmtCountPending.get() as { cnt: number };
+        if (cnt >= this.maxSize) {
+          this.stmtPurgeExpired.run(new Date().toISOString());
+          ({ cnt } = this.stmtCountPending.get() as { cnt: number });
+        }
+        if (cnt >= this.maxSize) {
+          const oldest = this.stmtOldestPending.get() as { message_id: string } | undefined;
+          if (oldest) this.stmtDeleteOldest.run(oldest.message_id);
+        }
+        this.stmtInsert.run({
+          message_id: entry.message.messageId,
+          destination: entry.destinationId,
+          stored_at: entry.storedAt,
+          expires_at: entry.message.expiresAt,
+          attempt_count: entry.attemptCount,
+          max_attempts: entry.maxAttempts,
+          state: entry.state,
+          payload: this.serializeMessage(entry.message),
+        });
       });
+      insertTransaction();
     } catch (err) {
       throw new Error(
-        `SQLiteSAFQueue.enqueue: failed to insert ${entry.message.messageId}: ${err instanceof Error ? err.message : String(err)}`,
+        `SQLiteSAFQueue.enqueue: failed to persist ${entry.message.messageId}: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }

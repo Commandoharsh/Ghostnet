@@ -35,7 +35,8 @@
  */
 
 import type { TransportAdapter, TransportCapabilities, TransportMessage, TransportState } from "../types";
-import { encodePacket, decodePacket, transportMessageToEnvelope, envelopeToTransportMessage } from "../codec";
+import { encodePacket, decodePacket, transportMessageToEnvelope, envelopeToTransportMessage, DEFAULT_MAX_PACKET_BYTES } from "../codec";
+import { fragment, isFragment, Reassembler } from "../fragmentation";
 
 // ---------------------------------------------------------------------------
 // Serial Port Driver Interface
@@ -218,8 +219,11 @@ export class LoRaSerialAdapter implements TransportAdapter {
 
   /** Rolling line buffer for incomplete AT responses. */
   private lineBuffer = "";
+  /** Bounded fragment reassembly state for inbound LoRa packets. */
+  private readonly reassembler: Reassembler;
   /** Reconnect attempt counter. */
   private reconnectCount = 0;
+  private reconnecting = false;
 
   /** Hardware signal info from the last received packet (never fabricated). */
   private lastSignal: SignalInfo = {};
@@ -241,6 +245,15 @@ export class LoRaSerialAdapter implements TransportAdapter {
     this.serialConfig = config.serial;
     this.radioParams = config.radio ?? {};
     this.maxPacketBytes = config.maxPacketBytes ?? 240; // Conservative LoRa limit
+    if (!Number.isInteger(this.maxPacketBytes) || this.maxPacketBytes <= 26 || this.maxPacketBytes > 65_535) {
+      throw new Error("LoRaSerialAdapter maxPacketBytes must be an integer between 27 and 65535");
+    }
+    this.reassembler = new Reassembler({
+      maxPendingMessages: 64,
+      reassemblyTimeoutMs: 30_000,
+      maxFragmentBytes: this.maxPacketBytes,
+      maxBufferedBytes: 1_048_576,
+    });
     this.maxReconnectAttempts = config.maxReconnectAttempts ?? 3;
     this.reconnectDelayMs = config.reconnectDelayMs ?? 5_000;
     this.driver = config.driver ?? new MockSerialDriver();
@@ -287,14 +300,15 @@ export class LoRaSerialAdapter implements TransportAdapter {
     this.unsubscribeDriverError = null;
 
     try {
-      if (this.driver.isOpen) {
-        await this.driver.close();
-      }
+      // Close even when isOpen is false: a native driver may still hold a
+      // stale handle after an unexpected close/error event.
+      await this.driver.close();
     } catch {
       // Best-effort close.
     } finally {
       this.state = "stopped";
       this.lineBuffer = "";
+      this.reassembler.pruneTimedOut();
     }
   }
 
@@ -321,26 +335,37 @@ export class LoRaSerialAdapter implements TransportAdapter {
       return { accepted: false, reason: "Message expired" };
     }
 
-    // Encode the full GhostNet packet envelope.
+    // Encode the complete GhostNet packet first. The radio MTU applies to
+    // each transmitted frame, not to the logical message as a whole.
     let encoded: Uint8Array;
     try {
       const envelope = transportMessageToEnvelope(message);
-      encoded = encodePacket(envelope, this.maxPacketBytes);
+      encoded = encodePacket(envelope, DEFAULT_MAX_PACKET_BYTES);
     } catch (error) {
       const msg = error instanceof Error ? error.message : "Packet encoding failed";
       return { accepted: false, reason: msg };
     }
 
-    if (encoded.byteLength > this.maxPacketBytes) {
-      return { accepted: false, reason: `Encoded packet (${encoded.byteLength} bytes) exceeds LoRa MTU (${this.maxPacketBytes} bytes)` };
+    let frames: Uint8Array[];
+    try {
+      frames = encoded.byteLength <= this.maxPacketBytes
+        ? [encoded]
+        : fragment(message.messageId, encoded, this.maxPacketBytes);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Packet fragmentation failed";
+      return { accepted: false, reason: msg };
     }
 
     const targetAddress = this.radioParams.address ?? 0;
-    const atCommand = buildAtSendCommand(targetAddress, encoded);
-
     try {
-      await this.driver.write(atCommand);
-      this.txCount++;
+      // Send sequentially to preserve fragment order on serial-backed radios.
+      for (const frame of frames) {
+        if (frame.byteLength > this.maxPacketBytes) {
+          throw new Error(`Fragment (${frame.byteLength} bytes) exceeds LoRa MTU (${this.maxPacketBytes} bytes)`);
+        }
+        await this.driver.write(buildAtSendCommand(targetAddress, frame));
+        this.txCount++;
+      }
       return { accepted: true };
     } catch (error) {
       this.txErrorCount++;
@@ -410,6 +435,13 @@ export class LoRaSerialAdapter implements TransportAdapter {
   /** Buffer incoming bytes and process complete lines. */
   private processIncomingChunk(chunk: Uint8Array): void {
     this.lineBuffer += TEXT_DECODER.decode(chunk);
+    // A malformed radio stream must not grow memory without bound while it
+    // withholds a newline. Drop the oversized partial line and report it.
+    if (this.lineBuffer.length > 131_072) {
+      this.lineBuffer = "";
+      this.emitError(new Error("LoRaSerialAdapter: dropped oversized unterminated serial line"));
+      return;
+    }
     const lines = this.lineBuffer.split("\n");
     // All complete lines are lines[0..n-2]; the incomplete tail stays in buffer.
     this.lineBuffer = lines.pop() ?? "";
@@ -429,19 +461,29 @@ export class LoRaSerialAdapter implements TransportAdapter {
     // Record hardware signal info.
     this.lastSignal = { ...frame.signal };
 
-    // Decode the GhostNet packet.
-    let parsed: ReturnType<typeof decodePacket>;
+    // Decode either a complete GhostNet packet or a transport fragment.
     let dataBytes: Uint8Array;
     try {
       dataBytes = hexToBytes(frame.dataHex);
-      parsed = decodePacket(dataBytes, this.maxPacketBytes);
     } catch {
-      // Malformed or non-GhostNet packet — drop silently.
+      return;
+    }
+
+    if (isFragment(dataBytes)) {
+      const assembled = this.reassembler.accept(dataBytes);
+      if (!assembled?.done) return;
+      dataBytes = assembled.payload;
+    }
+
+    let parsed: ReturnType<typeof decodePacket>;
+    try {
+      parsed = decodePacket(dataBytes, DEFAULT_MAX_PACKET_BYTES);
+    } catch {
+      // Malformed, incomplete, or non-GhostNet packet — drop silently.
       return;
     }
 
     const message = envelopeToTransportMessage(parsed);
-
     this.handlers.forEach(handler => {
       try {
         handler({ ...message, payload: new Uint8Array(message.payload) });
@@ -488,21 +530,29 @@ export class LoRaSerialAdapter implements TransportAdapter {
   }
 
   private async attemptReconnect(): Promise<void> {
+    if (this.reconnecting || this.state === "stopped") return;
     if (this.reconnectCount >= this.maxReconnectAttempts) {
       this.state = "error";
       this.emitError(new Error(`LoRaSerialAdapter: max reconnect attempts (${this.maxReconnectAttempts}) reached`));
       return;
     }
 
+    this.reconnecting = true;
     this.reconnectCount++;
-    await delay(this.reconnectDelayMs);
-
     try {
+      await delay(this.reconnectDelayMs);
+      if (this.isStopped()) return;
       await this.stop();
       await this.start();
     } catch {
-      // If reconnect fails, attempt again on the next error event.
+      // A subsequent driver error or explicit restart can trigger recovery.
+    } finally {
+      this.reconnecting = false;
     }
+  }
+
+  private isStopped(): boolean {
+    return this.state === "stopped";
   }
 
   private emitError(error: Error): void {

@@ -61,6 +61,7 @@ export class RetryManager {
   private readonly maxQueueSize: number;
   private readonly nowFn: () => number;
   private timerId: ReturnType<typeof setInterval> | null = null;
+  private ticking = false;
 
   constructor(config: RetryManagerConfig = {}) {
     this.maxAttempts = config.maxAttempts ?? 3;
@@ -71,6 +72,11 @@ export class RetryManager {
     this.jitterMs = config.jitterMs ?? 500;
     this.maxQueueSize = config.maxQueueSize ?? 200;
     this.nowFn = config.now ?? Date.now;
+    if (!Number.isInteger(this.maxAttempts) || this.maxAttempts < 1) throw new Error("maxAttempts must be a positive integer");
+    if (!Number.isFinite(this.initialDelayMs) || this.initialDelayMs < 1) throw new Error("initialDelayMs must be at least 1ms");
+    if (!Number.isFinite(this.maxDelayMs) || this.maxDelayMs < this.initialDelayMs) throw new Error("maxDelayMs must be >= initialDelayMs");
+    if (!Number.isFinite(this.jitterMs) || this.jitterMs < 0) throw new Error("jitterMs must be >= 0");
+    if (!Number.isInteger(this.maxQueueSize) || this.maxQueueSize < 1) throw new Error("maxQueueSize must be a positive integer");
   }
 
   /**
@@ -79,15 +85,16 @@ export class RetryManager {
    * @param attempt   Zero-based attempt index (0 = first retry).
    * @param withJitter Whether to add random jitter.  Pass false for deterministic tests.
    */
-  computeDelay(attempt: number, withJitter = true): number {
-    const base = Math.min(
-      this.initialDelayMs * Math.pow(2, attempt),
-      this.maxDelayMs,
-    );
+  computeDelay(attempt: number, withJitter = true, baseDelayMs = this.initialDelayMs): number {
+    const safeAttempt = Math.max(0, Math.floor(attempt));
+    const safeBase = Math.max(1, baseDelayMs);
+    // Avoid numeric overflow for corrupted/extreme attempt values.
+    const exponent = Math.min(safeAttempt, 52);
+    const base = Math.min(safeBase * Math.pow(2, exponent), this.maxDelayMs);
     const jitter = withJitter && this.jitterMs > 0
       ? Math.floor(Math.random() * this.jitterMs)
       : 0;
-    return base + jitter;
+    return Math.min(this.maxDelayMs, base + jitter);
   }
 
   /**
@@ -102,10 +109,14 @@ export class RetryManager {
     maxAttempts = this.maxAttempts,
     retryIntervalMs = this.initialDelayMs,
   ): boolean {
+    if (!message?.messageId || !adapterId?.trim()) return false;
+    if (!Number.isInteger(maxAttempts) || maxAttempts < 1) throw new Error("maxAttempts must be a positive integer");
+    if (!Number.isFinite(retryIntervalMs) || retryIntervalMs < 1) throw new Error("retryIntervalMs must be at least 1ms");
     if (this.queue.has(message.messageId)) return false;
     if (this.queue.size >= this.maxQueueSize) return false;
 
-    const delay = this.computeDelay(0);
+    const effectiveBaseDelay = retryIntervalMs > 0 ? retryIntervalMs : this.initialDelayMs;
+    const delay = this.computeDelay(0, true, effectiveBaseDelay);
     const record: RetryRecord = {
       messageId: message.messageId,
       message: { ...message, payload: new Uint8Array(message.payload) },
@@ -151,41 +162,54 @@ export class RetryManager {
     attemptFn: RetryAttemptFn,
     exhaustedFn: RetryExhaustedFn,
   ): Promise<void> {
-    const now = this.nowFn();
-
-    // Collect due records first to avoid mutating the map during iteration.
-    const due: RetryRecord[] = [];
-    for (const record of this.queue.values()) {
-      if (now >= record.nextRetryAtMs) {
-        due.push(record);
-      }
-    }
-
-    for (const record of due) {
-      // Message may have expired since it was queued.
-      if (Date.parse(record.message.expiresAt) <= now) {
-        this.queue.delete(record.messageId);
-        continue;
+    // Prevent overlapping timer ticks from attempting the same message twice
+    // while a slow serial/radio adapter call is still in flight.
+    if (this.ticking) return;
+    this.ticking = true;
+    try {
+      const now = this.nowFn();
+      const due: RetryRecord[] = [];
+      for (const record of this.queue.values()) {
+        if (now >= record.nextRetryAtMs) due.push(record);
       }
 
-      record.attemptCount++;
+      for (const record of due) {
+        // A previous callback may have removed the record while this tick ran.
+        if (!this.queue.has(record.messageId)) continue;
+        if (Date.parse(record.message.expiresAt) <= this.nowFn()) {
+          this.queue.delete(record.messageId);
+          continue;
+        }
 
-      const result = await attemptFn(record);
+        record.attemptCount++;
+        let result: { accepted: boolean; reason?: string };
+        try {
+          result = await attemptFn(record);
+          if (!result || typeof result.accepted !== "boolean") {
+            result = { accepted: false, reason: "Retry callback returned an invalid result" };
+          }
+        } catch (error) {
+          // Treat transient adapter exceptions like rejected attempts and keep
+          // processing other due records.
+          result = { accepted: false, reason: error instanceof Error ? error.message : String(error) };
+        }
 
-      if (result.accepted) {
-        this.queue.delete(record.messageId);
-        continue;
+        if (result.accepted) {
+          this.queue.delete(record.messageId);
+          continue;
+        }
+
+        if (record.attemptCount >= record.maxAttempts) {
+          this.queue.delete(record.messageId);
+          try { exhaustedFn(record); } catch { /* isolate observer failures */ }
+          continue;
+        }
+
+        const delay = this.computeDelay(record.attemptCount, true, record.retryIntervalMs);
+        record.nextRetryAtMs = this.nowFn() + delay;
       }
-
-      if (record.attemptCount >= record.maxAttempts) {
-        this.queue.delete(record.messageId);
-        exhaustedFn(record);
-        continue;
-      }
-
-      // Schedule next attempt with exponential backoff.
-      const delay = this.computeDelay(record.attemptCount);
-      record.nextRetryAtMs = this.nowFn() + delay;
+    } finally {
+      this.ticking = false;
     }
   }
 
@@ -205,7 +229,9 @@ export class RetryManager {
     if (this.timerId !== null) return;
     const interval = intervalMs ?? Math.max(100, this.initialDelayMs / 2);
     this.timerId = setInterval(() => {
-      void this.tick(attemptFn, exhaustedFn);
+      void this.tick(attemptFn, exhaustedFn).catch(() => {
+        // Keep the scheduler alive if an unexpected internal error occurs.
+      });
     }, interval);
     this.timerId.unref?.();
   }

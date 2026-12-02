@@ -261,3 +261,44 @@ test("backoff: expired message is dropped without calling attemptFn", async () =
   assert.equal(attemptCalled, false, "Expired message must not trigger attemptFn");
   assert.equal(mgr.size(), 0, "Queue must be empty after expiry drop");
 });
+
+test("backoff: adapter exception is retried instead of aborting queue processing", async () => {
+  resetClock();
+  const mgr = new RetryManager({ initialDelayMs: 100, maxDelayMs: 1_000, jitterMs: 0, maxAttempts: 2, now });
+  const first = makeMsg("backoff-throws-001");
+  const second = makeMsg("backoff-throws-002");
+  assert.equal(mgr.enqueue(first, "adapter"), true);
+  assert.equal(mgr.enqueue(second, "adapter"), true);
+  advanceClock(100);
+
+  const seen: string[] = [];
+  await mgr.tick(async record => {
+    seen.push(record.messageId);
+    if (record.messageId === first.messageId) throw new Error("adapter transient failure");
+    return { accepted: true };
+  }, () => {});
+
+  assert.deepEqual(seen.sort(), [first.messageId, second.messageId].sort());
+  assert.equal(mgr.has(first.messageId), true, "Thrown adapter call should remain queued for retry");
+  assert.equal(mgr.has(second.messageId), false, "Other due entries should still be processed");
+});
+
+test("backoff: per-message retryIntervalMs is used as its exponential base", async () => {
+  resetClock();
+  const mgr = new RetryManager({ initialDelayMs: 100, maxDelayMs: 5_000, jitterMs: 0, maxAttempts: 3, now });
+  const msg = makeMsg("backoff-custom-base");
+  mgr.enqueue(msg, "adapter", 3, 250);
+  advanceClock(249);
+  let attempts = 0;
+  await mgr.tick(async () => { attempts++; return { accepted: false }; }, () => {});
+  assert.equal(attempts, 0);
+  advanceClock(1);
+  await mgr.tick(async () => { attempts++; return { accepted: false }; }, () => {});
+  assert.equal(attempts, 1);
+  advanceClock(499);
+  await mgr.tick(async () => { attempts++; return { accepted: false }; }, () => {});
+  assert.equal(attempts, 1);
+  advanceClock(1);
+  await mgr.tick(async () => { attempts++; return { accepted: false }; }, () => {});
+  assert.equal(attempts, 2);
+});

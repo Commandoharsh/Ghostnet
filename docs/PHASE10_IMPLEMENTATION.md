@@ -1,3 +1,5 @@
+> **Hardening addendum:** The original Phase 10 report below records the initial implementation state. See [`PHASE9_PHASE10_HARDENING_REPORT.md`](./PHASE9_PHASE10_HARDENING_REPORT.md) for the current serial driver lifecycle and integrated LoRa fragmentation/reassembly. Physical LoRa hardware remains untested.
+
 # GhostNet — Phase 10 Implementation
 
 **Phase:** 10 — Real-World Device Integration and End-to-End Validation  

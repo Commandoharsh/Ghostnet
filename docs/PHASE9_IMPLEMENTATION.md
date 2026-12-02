@@ -1,3 +1,5 @@
+> **Hardening addendum:** The original Phase 9 report below records the initial implementation state. See [`PHASE9_PHASE10_HARDENING_REPORT.md`](./PHASE9_PHASE10_HARDENING_REPORT.md) for subsequent exponential-backoff and SQLite queue hardening. The retry manager now uses exponential backoff; SQLiteSAFQueue is implemented as an optional persistent queue backend.
+
 # GhostNet — Phase 9 Implementation
 
 **Phase:** 9 — Reliable Mesh Communication and Message Delivery  

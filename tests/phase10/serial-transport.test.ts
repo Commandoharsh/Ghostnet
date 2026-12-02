@@ -26,6 +26,7 @@ import {
   encodePacket,
   transportMessageToEnvelope,
 } from "../../src/lib/network/codec";
+import { fragment } from "../../src/lib/network/fragmentation";
 import { encodeTransportPayload } from "../../src/lib/network/codec";
 import type { TransportMessage } from "../../src/lib/network/types";
 
@@ -156,19 +157,14 @@ test("serial: send rejects expired messages", async () => {
   await adapter.stop();
 });
 
-test("serial: send rejects oversized packet", async () => {
-  const { adapter } = makeAdapter({ maxPacketBytes: 60 });
+test("serial: oversized logical packet is fragmented to fit the radio MTU", async () => {
+  const { adapter, driver } = makeAdapter({ maxPacketBytes: 60 });
   await adapter.initialize();
   await adapter.start();
 
-  // Build a message whose encoded packet exceeds 60 bytes.
-  const bigMsg = makeMsg("serial-big");
-  const result = await adapter.send(bigMsg);
-  // The encoded packet with metadata headers will likely exceed 60 bytes.
-  // We just verify it doesn't crash and returns a failure.
-  if (!result.accepted) {
-    assert.ok(result.reason, "Must have a reason for rejection");
-  }
+  const result = await adapter.send(makeMsg("serial-big"));
+  assert.equal(result.accepted, true, result.reason);
+  assert.ok(adapter.getStats().txCount > 1, "Large logical packet should transmit as multiple frames");
 
   await adapter.stop();
 });
@@ -220,6 +216,26 @@ test("serial: receive records signal info from hardware (never fabricated)", asy
   assert.equal(signal.rssiDbm, -72, "RSSI must match the hardware-provided value");
   assert.equal(signal.snrDb, 7.5, "SNR must match the hardware-provided value");
 
+  await adapter.stop();
+});
+
+test("serial: inbound fragments are reassembled before message delivery", async () => {
+  const { adapter, driver } = makeAdapter({ maxPacketBytes: 60 });
+  await adapter.initialize();
+  await adapter.start();
+
+  const received: TransportMessage[] = [];
+  adapter.onReceive(message => received.push(message));
+  const logical = encodePacket(transportMessageToEnvelope(makeMsg("serial-fragment-rx")));
+  const frames = fragment("serial-fragment-rx", logical, 60);
+
+  for (const frame of [...frames].reverse()) {
+    const hex = Array.from(frame).map(byte => byte.toString(16).padStart(2, "0")).join("");
+    driver.simulateRcvLine(12, hex);
+  }
+
+  assert.equal(received.length, 1);
+  assert.equal(received[0].messageId, "serial-fragment-rx");
   await adapter.stop();
 });
 

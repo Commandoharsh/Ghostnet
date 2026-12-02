@@ -1,3 +1,5 @@
+> **Superseding hardening report:** This audit is the original Phase 9/10 snapshot. Some limitations listed below have since been addressed in code: exponential retry, SQLite-backed SAF queue, Node.js RealSerialDriver, and LoRa packet fragmentation/reassembly are now implemented. Consult [`PHASE9_PHASE10_HARDENING_REPORT.md`](./PHASE9_PHASE10_HARDENING_REPORT.md) for exact changes and verification boundaries. Physical radio communication remains unverified.
+
 # GhostNet — Phase 9 & Phase 10 Final Audit
 
 **Date:** December 2, 2026  

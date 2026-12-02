@@ -23,6 +23,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { RealSerialDriver } from "../../src/lib/network/adapters/real-serial-driver";
+import type { SerialPortFactory } from "../../src/lib/network/adapters/real-serial-driver";
 import { MockSerialDriver } from "../../src/lib/network/adapters/serial-transport";
 import type { SerialPortDriver } from "../../src/lib/network/adapters/serial-transport";
 
@@ -129,21 +130,13 @@ test("real-serial: open() succeeds on a SerialPortMock port", async () => {
   const portPath = nextPortPath();
   SerialPortMock.binding.createPort(portPath, { echo: false });
 
-  // RealSerialDriver uses `require('serialport').SerialPort`.
-  // We replace it temporarily with SerialPortMock for this test.
-  const realModule = require("serialport");
-  const originalSerialPort = realModule.SerialPort;
-  realModule.SerialPort = SerialPortMock;
-
-  const driver = new RealSerialDriver();
-  try {
-    await driver.open({ path: portPath, baudRate: 9600 });
-    assert.equal(driver.isOpen, true);
-    await driver.close();
-    assert.equal(driver.isOpen, false);
-  } finally {
-    realModule.SerialPort = originalSerialPort;
-  }
+  // Inject SerialPortMock through the driver's supported factory seam.
+  // The serialport package exposes read-only ESM/CJS interop exports.
+  const driver = new RealSerialDriver(SerialPortMock as unknown as SerialPortFactory);
+  await driver.open({ path: portPath, baudRate: 9600 });
+  assert.equal(driver.isOpen, true);
+  await driver.close();
+  assert.equal(driver.isOpen, false);
 });
 
 test("real-serial: write() sends bytes when port is open (mock)", async () => {
@@ -152,11 +145,7 @@ test("real-serial: write() sends bytes when port is open (mock)", async () => {
   const portPath = nextPortPath();
   SerialPortMock.binding.createPort(portPath, { echo: true }); // echo = loopback
 
-  const realModule = require("serialport");
-  const originalSerialPort = realModule.SerialPort;
-  realModule.SerialPort = SerialPortMock;
-
-  const driver = new RealSerialDriver();
+  const driver = new RealSerialDriver(SerialPortMock as unknown as SerialPortFactory);
   const received: Uint8Array[] = [];
   driver.onData(d => received.push(d));
 
@@ -176,7 +165,6 @@ test("real-serial: write() sends bytes when port is open (mock)", async () => {
     assert.ok(combined.includes(0x47), "Written bytes must appear in received data");
   } finally {
     await driver.close().catch(() => {});
-    realModule.SerialPort = originalSerialPort;
   }
 });
 
@@ -186,11 +174,7 @@ test("real-serial: double open() throws", async () => {
   const portPath = nextPortPath();
   SerialPortMock.binding.createPort(portPath, { echo: false });
 
-  const realModule = require("serialport");
-  const originalSerialPort = realModule.SerialPort;
-  realModule.SerialPort = SerialPortMock;
-
-  const driver = new RealSerialDriver();
+  const driver = new RealSerialDriver(SerialPortMock as unknown as SerialPortFactory);
   try {
     await driver.open({ path: portPath, baudRate: 9600 });
     await assert.rejects(
@@ -199,7 +183,6 @@ test("real-serial: double open() throws", async () => {
     );
   } finally {
     await driver.close().catch(() => {});
-    realModule.SerialPort = originalSerialPort;
   }
 });
 

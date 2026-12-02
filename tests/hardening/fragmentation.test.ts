@@ -108,7 +108,7 @@ test("frag: fragment CRC-32 matches actual payload bytes", () => {
   const frags = fragment("msg-id-004", payload, MTU);
   for (const frag of frags) {
     const view = new DataView(frag.buffer, frag.byteOffset, frag.byteLength);
-    const storedCrc = view.getUint32(13, false);
+    const storedCrc = view.getUint32(21, false);
     const actualPayload = frag.subarray(FRAG_HEADER_SIZE);
     assert.equal(storedCrc, crc32(actualPayload), "Stored CRC must match actual payload CRC");
   }
@@ -317,5 +317,35 @@ test("frag: single-fragment round-trip (small payload, MTU=240)", () => {
   const reassembler = new Reassembler();
   const r = reassembler.accept(frags[0]);
   assert.ok(r && r.done);
+  if (!r || !r.done) throw new Error("Expected the single fragment to reassemble immediately");
   assert.deepEqual(Array.from(r.payload), Array.from(payload));
+});
+
+
+test("frag: IDs sharing the same prefix use distinct reassembly sessions", () => {
+  const reassembler = new Reassembler();
+  const payload = randomBytes(DATA_PER_FRAG * 2);
+  const first = fragment("message-alpha-unique", payload, MTU);
+  const second = fragment("message-beta-unique", payload, MTU);
+
+  assert.equal(reassembler.accept(first[0])?.done, false);
+  assert.equal(reassembler.accept(second[0])?.done, false);
+  assert.equal(reassembler.activeSessions(), 2);
+});
+
+test("frag: reassembler rejects fragments larger than configured frame limit", () => {
+  const reassembler = new Reassembler({ maxFragmentBytes: MTU });
+  const valid = fragment("bounded-frame", randomBytes(10), MTU)[0];
+  const oversized = new Uint8Array(MTU + 1);
+  oversized.set(valid);
+  assert.equal(reassembler.accept(oversized), null);
+});
+
+test("frag: reassembler enforces a total buffered-byte budget", () => {
+  const reassembler = new Reassembler({ maxFragmentBytes: MTU, maxBufferedBytes: 50 });
+  const payload = randomBytes(DATA_PER_FRAG * 2);
+  const frames = fragment("bounded-memory", payload, MTU);
+  assert.equal(reassembler.accept(frames[0])?.done, false);
+  assert.equal(reassembler.accept(frames[1]), null);
+  assert.equal(reassembler.activeSessions(), 1);
 });
