@@ -45,3 +45,7 @@ Type-check with `npm run typecheck`; production build with `npm run build`.
 ## Kiro guidance
 
 See `.kiro/steering/` and `.kiro/specs/`. Inspect existing files before applying changes to another GhostNet checkout.
+
+## Additional transports: BLE and Ethernet
+
+GhostNet now includes BLE GATT and Ethernet/TCP transport adapters behind the shared `TransportAdapter` contract. See [`docs/MULTI_TRANSPORT_GUIDE.md`](docs/MULTI_TRANSPORT_GUIDE.md) for registration examples, BLE peripheral requirements, LAN peer discovery, and deployment limitations. The automated tests use a mock BLE link and local TCP loopback; physical BLE interoperability and multi-host LAN operation still require device testing.

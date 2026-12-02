@@ -7,10 +7,14 @@
     "build": "next build",
     "start": "next start --hostname 0.0.0.0",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test \"tests/**/*.test.ts\""
+    "test": "tsx --test \"tests/**/*.test.ts\"",
+    "ble:host": "tsx scripts/ble-hardware-test.ts host",
+    "ble:client": "tsx scripts/ble-hardware-test.ts client"
   },
   "dependencies": {
     "@serialport/bindings-cpp": "^13.0.1",
+    "@stoprocent/bleno": "^0.13.1",
+    "@stoprocent/noble": "^2.8.0",
     "@types/better-sqlite3": "^9.6.0",
     "better-sqlite3": "^13.2.0",
     "lucide-react": "^0.468.0",
@@ -28,8 +32,8 @@
   },
   "allowScripts": {
     "esbuild@0.28.2": true,
-    "@serialport/bindings-cpp@13.0.1": true,
-    "@serialport/bindings-cpp@13.0.0": true,
-    "better-sqlite3@13.2.0": true
+    "@stoprocent/bleno@0.13.1": true,
+    "@stoprocent/noble@2.8.0": true,
+    "@stoprocent/bluetooth-hci-socket@2.3.0": true
   }
 }
